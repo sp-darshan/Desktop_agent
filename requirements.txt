@@ -1,8 +1,13 @@
 google-genai>=3.2.0
 mss
 pillow
-pyautogui
 pynput
 sounddevice
 numpy
 PySide6
+python-dotenv
+requests
+sherpa-onnx
+comtypes
+rapidfuzz
+pytest

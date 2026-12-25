@@ -1,0 +1,5 @@
+# Names and terms you often say, one per line. Restart the agent after editing.
+Darshan
+Notepad
+Chrome
+VS Code

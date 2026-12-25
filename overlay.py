@@ -1,13 +1,21 @@
+import ctypes
 import math
-import sys
-import threading
+import time
 from PySide6.QtCore import Qt, QTimer, Signal, QObject, QRectF, QPointF
 from PySide6.QtGui import QPainter, QPen, QColor, QFont, QBrush, QFontMetrics, QPainterPath, QPolygonF
 from PySide6.QtWidgets import QApplication, QWidget
 import json
 
+_STATES = {"listening": (56, 205, 145), "working": (64, 169, 255), "ok": (56, 205, 145), "warn": (250, 185, 65),
+           "ask": (250, 185, 65), "error": (245, 92, 92), "muted": (148, 163, 184)}
+
+
 class OverlayBridge(QObject):
+    """Signals may be emitted from any thread; Qt delivers them on the main thread."""
     draw_signal = Signal(str, int)  # JSON-encoded shape dict, duration_ms
+    status_signal = Signal(str, str, int)  # state, text, duration_ms (0 = until replaced)
+    labels_signal = Signal(str)  # JSON list of [number, x, y] in 0-1000 units; [] clears
+    quit_signal = Signal()
 
 
 class ScreenOverlay(QWidget):
@@ -18,7 +26,9 @@ class ScreenOverlay(QWidget):
             | Qt.WindowType.WindowStaysOnTopHint
             | Qt.WindowType.Tool
             | Qt.WindowType.WindowTransparentForInput
+            | Qt.WindowType.WindowDoesNotAcceptFocus
         )
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
 
@@ -26,7 +36,63 @@ class ScreenOverlay(QWidget):
         self.setGeometry(screen)
 
         self.shapes = []
+        self.labels = []
+        self._idle = ("listening", "Listening")
+        self._status, self._status_until = self._idle, 0.0
         bridge.draw_signal.connect(self._add_shape)
+        bridge.status_signal.connect(self._set_status)
+        bridge.labels_signal.connect(self._set_labels)
+        bridge.quit_signal.connect(QApplication.instance().quit)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        # Keep our own drawings out of screen captures, so the model never reacts to them.
+        fn = ctypes.windll.user32.SetWindowDisplayAffinity
+        fn.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+        if not fn(int(self.winId()), 0x11):
+            print("[OVERLAY] Could not hide the overlay from screen capture.")
+
+    def _set_status(self, state: str, text: str, duration_ms: int):
+        self._status = (state, text)
+        if duration_ms == 0:
+            self._idle = self._status
+        else:
+            self._status_until = until = time.monotonic() + duration_ms / 1000
+
+            def restore():
+                if self._status_until == until:
+                    self._status = self._idle
+                    self.update()
+
+            QTimer.singleShot(duration_ms, restore)
+        self.update()
+
+    def _set_labels(self, labels_json: str):
+        self.labels = json.loads(labels_json)
+        self.update()
+
+    def _draw_status(self, painter: QPainter, metrics: QFontMetrics):
+        state, text = self._status
+        text = metrics.elidedText(text, Qt.TextElideMode.ElideRight, int(self.width() * 0.6))
+        w, h = metrics.horizontalAdvance(text) + 38, metrics.height() + 12
+        rect = QRectF((self.width() - w) / 2, 8, w, h)
+        painter.setPen(QPen(QColor(255, 255, 255, 40), 1))
+        painter.setBrush(QBrush(QColor(18, 22, 30, 225)))
+        painter.drawRoundedRect(rect, h / 2, h / 2)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QBrush(QColor(*_STATES.get(state, (148, 163, 184)))))
+        painter.drawEllipse(QPointF(rect.left() + 15, rect.center().y()), 4, 4)
+        painter.setPen(QColor(245, 248, 255))
+        painter.drawText(rect.adjusted(26, 0, -10, 0), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, text)
+
+    def _draw_labels(self, painter: QPainter):
+        for number, x, y in self.labels:
+            px, py = self._to_px(x, y)
+            rect = QRectF(px - 13, py - 13, 26, 26)
+            painter.setPen(QPen(QColor(18, 22, 30), 2))
+            painter.setBrush(QBrush(QColor(255, 205, 60)))
+            painter.drawEllipse(rect)
+            painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, str(number))
 
     def _to_px(self, x_norm: float, y_norm: float) -> tuple[float, float]:
         x = max(0.0, min(1000.0, float(x_norm))) / 1000.0 * self.width()
@@ -84,15 +150,14 @@ class ScreenOverlay(QWidget):
         painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, label)
 
     def paintEvent(self, event):
-        if not self.shapes:
-            return
-
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
 
         font = QFont("Segoe UI", 10, QFont.Weight.DemiBold)
         painter.setFont(font)
         metrics = QFontMetrics(font)
+        self._draw_status(painter, metrics)
+        self._draw_labels(painter)
 
         accent = QColor(56, 152, 255)
         halo_pen = QPen(QColor(accent.red(), accent.green(), accent.blue(), 65), 10, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
@@ -174,17 +239,3 @@ class ScreenOverlay(QWidget):
 
             if label:
                 self._draw_pill(painter, metrics, accent, anchor_x, anchor_y, label)
-
-
-def start_overlay_thread() -> OverlayBridge:
-    bridge = OverlayBridge()
-
-    def _run():
-        app = QApplication.instance() or QApplication(sys.argv)
-        overlay = ScreenOverlay(bridge)
-        overlay.show()
-        app.exec()
-
-    t = threading.Thread(target=_run, daemon=True)
-    t.start()
-    return bridge
